@@ -16,17 +16,19 @@
  *
  * Two credentials, two jobs - do not conflate them:
  *   - The OAuth *user* token establishes IDENTITY. Never stored, logged, or returned.
- *   - GITHUB_TOKEN (the PAT) supplies AUTHORITY: a visitor's own token has no write
- *     access to this repo, so the PAT is what actually creates the branch and PR.
+ *   - The `bakeit-signer` GitHub App supplies AUTHORITY: a visitor's own token has no
+ *     write access to this repo, so the App's installation token creates the branch and PR.
  *
  * Env:
- *   GITHUB_TOKEN                (required) fine-grained PAT: Contents + Pull requests write
+ *   GITHUB_APP_CLIENT_ID        (required) GitHub App client id: the JWT issuer
+ *   GITHUB_APP_INSTALLATION_ID  (required) the App's installation on this repo
+ *   GITHUB_APP_PRIVATE_KEY      (required) the App's private key, full PEM
  *   GITHUB_OAUTH_CLIENT_ID      (required) OAuth App client id (public)
  *   GITHUB_OAUTH_CLIENT_SECRET  (required) OAuth App secret; doubles as the HMAC key for `state`
  *   SIGN_MODE                   'pr' (default) | 'commit'
  *   GITHUB_OWNER / GITHUB_REPO / GITHUB_BRANCH   optional overrides
  */
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, sign, timingSafeEqual } from 'node:crypto';
 
 const OWNER = process.env.GITHUB_OWNER ?? 'am0wa';
 const REPO = process.env.GITHUB_REPO ?? 'bakeit';
@@ -103,7 +105,46 @@ function checkState(secret: string, state: string | null): StateCheck {
   return 'ok';
 }
 
-/** Authenticated GitHub API call. `token` is the PAT unless stated otherwise. */
+interface AppCredentials {
+  clientId: string;
+  installationId: string;
+  privateKey: string;
+}
+
+/**
+ * Module scope, so a warm instance reuses its token: installation tokens live one hour,
+ * and one is minted only when the cached one has under five minutes left.
+ */
+let installation: { token: string; expiresAt: number } | undefined;
+
+/**
+ * AUTHORITY: an installation token for the GitHub App. Nothing long-lived expires - the
+ * private key signs a short JWT that identifies the App, and GitHub trades it for a
+ * one-hour token scoped to the App's installation (this repo only).
+ */
+async function installationToken(app: AppCredentials): Promise<string> {
+  if (installation && installation.expiresAt - Date.now() > 5 * 60 * 1000) {
+    return installation.token;
+  }
+
+  // RS256 JWT. `iat` is backdated a minute to absorb clock drift; GitHub caps `exp` at 10 min.
+  const now = Math.floor(Date.now() / 1000);
+  const part = (v: object) => b64url(Buffer.from(JSON.stringify(v)));
+  const header = part({ alg: 'RS256', typ: 'JWT' });
+  const claims = part({ iat: now - 60, exp: now + 9 * 60, iss: app.clientId });
+  const unsigned = `${header}.${claims}`;
+  const jwt = `${unsigned}.${b64url(sign('sha256', Buffer.from(unsigned), app.privateKey))}`;
+
+  const res = await gh(`/app/installations/${app.installationId}/access_tokens`, jwt, {
+    method: 'POST',
+  });
+  if (!res.ok) throw new Error(`installation token failed: ${res.status}`);
+  const body = (await res.json()) as { token: string; expires_at: string };
+  installation = { token: body.token, expiresAt: Date.parse(body.expires_at) };
+  return body.token;
+}
+
+/** Authenticated GitHub API call. `token` is the installation token unless stated otherwise. */
 function gh(path: string, token: string, init: RequestInit = {}): Promise<Response> {
   return fetch(`${API}${path}`, {
     ...init,
@@ -175,16 +216,22 @@ async function overCapacity(token: string, mode: 'pr' | 'commit'): Promise<boole
 export async function GET(request: Request): Promise<Response> {
   const clientId = process.env.GITHUB_OAUTH_CLIENT_ID;
   const clientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET;
-  const token = process.env.GITHUB_TOKEN;
-  if (!clientId || !clientSecret || !token) {
+  const appClientId = process.env.GITHUB_APP_CLIENT_ID;
+  const installationId = process.env.GITHUB_APP_INSTALLATION_ID;
+  // Vercel keeps multi-line values; this also accepts a PEM pasted with literal `\n`s.
+  const privateKey = process.env.GITHUB_APP_PRIVATE_KEY?.replace(/\\n/g, '\n');
+  if (!clientId || !clientSecret || !appClientId || !installationId || !privateKey) {
     // Log for us, stay generic for the caller: never hint at which value is missing.
     console.error('[sign] missing env:', {
       clientId: Boolean(clientId),
       clientSecret: Boolean(clientSecret),
-      token: Boolean(token),
+      appClientId: Boolean(appClientId),
+      installationId: Boolean(installationId),
+      privateKey: Boolean(privateKey),
     });
     return fail('Signing is misconfigured.', 500);
   }
+  const app: AppCredentials = { clientId: appClientId, installationId, privateKey };
 
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
@@ -234,7 +281,9 @@ export async function GET(request: Request): Promise<Response> {
 
     const mode = process.env.SIGN_MODE === 'commit' ? 'commit' : 'pr';
 
-    // 3. Capacity before any further work.
+    // 3. Authority, then capacity before any further work. Minted only after a real
+    // identity, so a failed code exchange never costs the App a token.
+    const token = await installationToken(app);
     if (await overCapacity(token, mode)) return back('busy');
 
     // 4. One directory listing answers both "already signed?" and "how many total?".

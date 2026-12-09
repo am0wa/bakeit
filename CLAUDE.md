@@ -76,10 +76,9 @@ constraint, so there is no dedupe logic anywhere. `SignManifesto.astro` reads th
 is a commit, and the wall only changes on rebuild (Vercel auto-builds on push to `main`).
 
 - `api/sign.ts` is a **Vercel function** at the repo root (not an Astro route — no adapter is
-  installed, and `@astrojs/vercel` would change the whole build output). It validates the handle,
-  confirms the GitHub account exists, checks the file does not already exist, then writes it.
-  `api/ping.ts` exists only to prove root-level `api/` is picked up; delete it once confirmed.
-- **Both functions must use a NAMED METHOD EXPORT** (`export async function POST`), never
+  installed, and `@astrojs/vercel` would change the whole build output). It runs the OAuth flow,
+  checks the file does not already exist, then writes it.
+- **The function must use a NAMED METHOD EXPORT** (`export async function GET`), never
   `export default`. Vercel's Node runtime only takes the Web-handler path for a module exporting
   `fetch` or a named HTTP method; a bare default export is treated as a legacy `(req, res)`
   handler, so it receives an `IncomingMessage`, the returned `Response` is discarded, and the
@@ -87,10 +86,14 @@ is a commit, and the wall only changes on rebuild (Vercel auto-builds on push to
 - **`SIGN_MODE` defaults to `pr`**: each signature arrives as a pull request on a `sign/<handle>`
   branch, so nothing reaches `main` — and no production rebuild happens — without an explicit
   merge. Set `SIGN_MODE=commit` to write straight to `main` (instant, unmoderated).
-- `GITHUB_TOKEN` is a fine-grained PAT (this repo only) set in Vercel's env. It needs
-  **Contents: Read and write** and — because PR mode is the default — **Pull requests: Read and
-  write**. (Metadata: Read-only is automatic; `GET /users/{handle}` needs no permission.)
-  **Never give it a `PUBLIC_` prefix** — that would inline the token into the client bundle.
+- **Authority is the `bakeit-signer` GitHub App**, installed on this repo only, with **Contents:
+  Read and write** and **Pull requests: Read and write** (Metadata: Read-only is automatic);
+  webhook off, no callback URL. `installationToken()` signs a 9-minute RS256 JWT with the App's
+  private key and trades it for a one-hour installation token, cached at module scope. Env:
+  `GITHUB_APP_CLIENT_ID` (the JWT `iss`), `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`
+  (full PEM). It replaced a fine-grained PAT, which expired and needed a manual rotate-and-redeploy,
+  was tied to the owner's account and rate limit, and authored every PR as the owner.
+  **Never give any of these a `PUBLIC_` prefix** — that would inline the key into the client bundle.
 - **`vercel.json` is load-bearing, not boilerplate.** `git.deploymentEnabled: {"sign/*": false}`
   stops signature branches from creating preview deployments. Without it PR mode costs **two**
   deployments per signature (preview on push, production on merge) versus one for commit mode —
@@ -101,9 +104,9 @@ is a commit, and the wall only changes on rebuild (Vercel auto-builds on push to
   build) or queued a PR (live after a merge). Do not hardcode either promise in the markup.
   In PR mode the function also returns the count **unchanged** — the signature is not on the wall
   until merge, so bumping it would show a number the next page load contradicts.
-- **Moderation is the merge** in PR mode (`git revert` in commit mode). Impersonation is possible
-  by design — anyone can type any handle, and the commit is authored by the PAT's identity, not
-  the signer's — so review the PR rather than trusting the handle.
+- **Moderation is the merge** in PR mode (`git revert` in commit mode). Branches, commits and PRs
+  are authored by `bakeit-signer[bot]`; the signer's identity lives only in the file, taken from
+  `GET /user`.
 - GitHub's **"Automatically delete head branches"** is enabled, or `sign/*` branches would
   accumulate. Hobby also allows only **1 concurrent build**, so simultaneous merges queue.
 - **The cap is mode-dependent, and that matters.** `overCapacity()` counts commits on the base
@@ -113,18 +116,20 @@ is a commit, and the wall only changes on rebuild (Vercel auto-builds on push to
   (renameable). `MAX_PENDING_PRS` must stay **under 100**, or the single `per_page=100` page stops
   being sufficient and real pagination is needed. Both checks **fail open**: a GitHub outage must
   not block signing, and a missed cap only costs noise.
-- **Capacity is checked before `GET /users`, deliberately.** Each request spends calls from a
-  shared **5,000/hr** token budget, so ~1,250 req/hr exhausts it and breaks signing for everyone —
-  a real DoS vector. Checking capacity first makes a flood cost one call per request instead of
-  four. Shape validation runs before any network call, so bad handles cost zero. **Do not reorder
-  these for readability.**
+- **Capacity is the first call on the App's budget, deliberately.** The installation has its own
+  **5,000/hr** API budget (separate from the owner's), and a signature spends up to six calls from
+  it; exhausting it breaks signing for everyone. Identity (`GET /user`) runs on the visitor's own
+  token, and only a completed OAuth flow reaches the App at all. Checking capacity first means a
+  full queue costs one App call per request. **Do not reorder these for readability.**
 - **The `Origin` check is not a control.** A script can omit or forge the header, and an absent
   header is allowed on purpose (curl, privacy tooling). It only turns away casual cross-site
   embedding. Do not build on it.
-- **Kill switch: revoke the PAT on GitHub.** Immediate, server-side, no redeploy — every call
-  fails, the function returns its generic 502, and the site is unaffected because the wall is
-  static. Deleting `GITHUB_TOKEN` in Vercel is *not* equivalent: env vars bind at deploy time, so
-  it needs a redeploy to take effect.
+- **Kill switch: suspend the App's installation** (GitHub → Settings → Applications → Installed
+  GitHub Apps → `bakeit-signer` → Configure → Suspend). Immediate, server-side, reversible, no
+  redeploy — every call fails, signing reports an error, and the site is unaffected because the
+  wall is static. Deleting the private key is *not* equivalent: it stops new tokens, but one
+  already minted stays valid for up to an hour. Neither is removing the env vars in Vercel: env
+  vars bind at deploy time, so that needs a redeploy to take effect.
 - **CAPTCHA is deliberately absent.** Turnstile is the escalation if abuse appears: invisible mode,
   verify with one `POST` to `challenges.cloudflare.com/turnstile/v0/siteverify`, secret in
   `TURNSTILE_SECRET_KEY` (no `PUBLIC_` prefix), placed **before** any GitHub call so rejected bots
@@ -136,8 +141,9 @@ is a commit, and the wall only changes on rebuild (Vercel auto-builds on push to
   anyone — proven by signing as `@octocat`. That export was **deleted**, not guarded: the
   impersonable path no longer exists. Do not reintroduce a caller-supplied handle.
 - **Two credentials, two jobs.** The OAuth *user* token establishes **identity** (never stored,
-  logged, or returned); `GITHUB_TOKEN` supplies **authority**, because a visitor's own token has no
-  write access to this repo. Env: `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`.
+  logged, or returned); the App's installation token supplies **authority**, because a visitor's
+  own token has no write access to this repo. Env: `GITHUB_OAUTH_CLIENT_ID`,
+  `GITHUB_OAUTH_CLIENT_SECRET`.
 - **The `state` parameter is mandatory, not garnish.** Without it an attacker can craft a link that
   signs the manifesto as whoever clicks it — the exact harm OAuth removes. It is stateless:
   `<nonce>.<issuedAt>.<hmac>` keyed on the client secret, verified with `timingSafeEqual` plus a
@@ -165,12 +171,13 @@ is a commit, and the wall only changes on rebuild (Vercel auto-builds on push to
   tolerates a missing `at` — without that, one hand-written file would **fail the whole site
   build**, not just render oddly.
 - **Branch protection:** *Require a pull request before merging* on `main` (admin bypass left on)
-  is worth having — it makes the PAT structurally unable to write to `main` even if `SIGN_MODE`
-  is flipped to `commit`. But do **not** add any of these, each of which deadlocks signing:
-  *require status checks* (no Vercel check ever reports on `sign/*`, since `vercel.json` disables
-  those deployments, so the PR can never be merged), *require approvals* (signature PRs are
-  opened by your own PAT and GitHub forbids self-approval), or protection on `sign/*` itself
-  (rules can prevent the automatic head-branch deletion).
+  is worth having — the App is not on the bypass list, so it is structurally unable to write to
+  `main` even if `SIGN_MODE` is flipped to `commit`. Keep it off that list. But do **not** add
+  either of these, each of which deadlocks signing: *require status checks* (no Vercel check ever
+  reports on `sign/*`, since `vercel.json` disables those deployments, so the PR can never be
+  merged), or protection on `sign/*` itself (rules can prevent the automatic head-branch
+  deletion). *Require approvals* is safe now that PRs are authored by the bot rather than the
+  owner (GitHub forbids self-approval), but optional — the merge is already the review.
 - The component owns its anchor via `id={anchor}` on the root element, and there is deliberately
   **no markdown heading** above it: the signing form is the manifesto's closing call to action, not
   a topic, so a `##` there would put an action item in the "On this page" ToC. The wall's own `<h3>`
